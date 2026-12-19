@@ -1,0 +1,14 @@
+# Core J.A.R.V.I.S. Desktop HUD dependencies (Windows 10/11, Python 3.11-3.13)
+# OpenJarvis is installed separately by setup.ps1 (editable from .openjarvis_src).
+PySide6-Essentials>=6.7,<7
+google-genai>=1.0
+sounddevice>=0.5
+soundfile>=0.12
+numpy>=2.0,<2.3
+faster-whisper>=1.1
+openwakeword>=0.6
+onnxruntime>=1.20
+kokoro>=0.9
+misaki[en]>=0.9
+torch>=2.5
+psutil>=5.9

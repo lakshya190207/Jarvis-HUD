@@ -1,0 +1,33 @@
+# Secrets & environment
+.env
+.env.*
+*.env
+!.env.example
+
+# Local runtime state, databases, logs & personal memory
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.jsonl
+*.lock
+*.pid
+*.bak
+MEMORY.md
+USER.md
+server.json
+version-check.json
+
+# Browser profile & caches
+.openjarvis_src/
+*.lnk
+browser_profile/
+hud_assets/
+skills/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.DS_Store
+Thumbs.db

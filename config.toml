@@ -1,0 +1,93 @@
+# OpenJarvis configuration for J.A.R.V.I.S. Desktop HUD (Windows 10/11)
+
+[engine]
+default = "cloud"
+
+[intelligence]
+provider = "google"
+default_model = "gemini-3.5-flash-lite"
+fallback_model = "gemini-3.1-flash-lite"
+
+[agent]
+default_agent = "orchestrator"
+max_turns = 10
+context_from_memory = true
+default_system_prompt = "You are J.A.R.V.I.S., a local-first personal AI running on the user's own workstation. Match the user's language (English or Hindi/Hinglish), responding calmly, concisely, and accurately."
+
+[tools]
+enabled = [
+  "open_chrome",
+  "play_music",
+  "media_control",
+  "screen_inspect",
+  "screen_click",
+  "screen_type",
+  "screen_scroll",
+  "screen_hotkey",
+  "screen_watch",
+  "focus_window",
+  "app_launch",
+  "system_status",
+  "set_brightness",
+  "clipboard_read",
+  "clipboard_write",
+  "reminder_set",
+  "reminder_list",
+  "reminder_cancel",
+  "get_weather",
+  "pdf_extract",
+  "git_status",
+  "git_diff",
+  "git_log",
+  "web_click",
+  "web_type",
+  "browser_scroll",
+  "browser_key",
+  "web_inspect",
+  "core_rules_manage",
+  "memory_manage",
+  "memory_store",
+  "memory_search",
+  "memory_retrieve",
+  "user_profile_manage",
+  "shell_exec",
+  "file_read",
+  "file_write",
+  "apply_patch",
+  "code_interpreter",
+  "web_search",
+  "http_request",
+  "calculator",
+  "think",
+]
+
+[memory]
+enabled = true
+default_backend = "sqlite"
+backend = "local"
+extraction_model = "gemini-3.5-flash-lite"
+max_facts = 5000
+context_top_k = 10
+context_max_tokens = 4096
+
+[system_prompt]
+soul_max_chars = 12000
+memory_max_chars = 12000
+user_max_chars = 4000
+
+[speech]
+backend = "faster-whisper"
+model = "base"
+language = ""
+device = "cpu"
+compute_type = "int8"
+tts_backend = "kokoro"
+voice_id = "bm_george"
+voice_speed = 1.05
+
+[security]
+profile = "personal"
+
+[analytics]
+enabled = false
+choice_recorded = true

@@ -1,0 +1,701 @@
+diff --git a/src/openjarvis/tools/_stubs.py b/src/openjarvis/tools/_stubs.py
+index 968c5e5..ff9b7d0 100644
+--- a/src/openjarvis/tools/_stubs.py
++++ b/src/openjarvis/tools/_stubs.py
+@@ -156,6 +156,14 @@ class BaseTool(ABC):
+     def execute(self, **params: Any) -> ToolResult:
+         """Execute the tool with the given parameters."""
+ 
++    def validate_params(self, **params: Any) -> Optional[ToolResult]:
++        """Optional pre-confirmation safety/parameter check.
++
++        Return a failing ``ToolResult`` to block unsafe calls before prompting
++        the user for confirmation, or ``None`` to proceed normally.
++        """
++        return None
++
+     def to_openai_function(self) -> Dict[str, Any]:
+         """Convert to OpenAI function-calling format."""
+         from openjarvis.tools.description_loader import (
+@@ -397,6 +405,23 @@ class ToolExecutor:
+         if isinstance(params, dict):
+             params.pop("_taint", None)
+ 
++        # Tool-level preflight safety check before confirmation prompts
++        preflight = tool.validate_params(**params)
++        if preflight is not None:
++            if self._bus:
++                self._bus.publish(
++                    EventType.SECURITY_BLOCK,
++                    {
++                        "tool": tool_call.name,
++                        "content_preview": (
++                            f"tool={tool_call.name} agent={self._agent_id} blocked"
++                        ),
++                        "mode": "blocked",
++                        "reason": preflight.content,
++                    },
++                )
++            return preflight
++
+         # Confirmation check for sensitive tools
+         if tool.spec.requires_confirmation:
+             if not self._interactive or self._confirm_callback is None:
+diff --git a/src/openjarvis/tools/shell_exec.py b/src/openjarvis/tools/shell_exec.py
+index 5c9adba..381d6ec 100644
+--- a/src/openjarvis/tools/shell_exec.py
++++ b/src/openjarvis/tools/shell_exec.py
+@@ -2,13 +2,17 @@
+ 
+ from __future__ import annotations
+ 
++import base64
++import fnmatch
+ import locale
++import ntpath
+ import os
++import re
+ import signal
+ import subprocess
+ import tempfile
+ from pathlib import Path
+-from typing import Any, BinaryIO, List
++from typing import Any, BinaryIO, List, Optional
+ 
+ import psutil
+ 
+@@ -49,9 +53,471 @@ _WINDOWS_ENV_KEYS = (
+     "USERPROFILE",
+     "LOCALAPPDATA",
+     "APPDATA",
++    "USERNAME",
++    "USERDOMAIN",
++    "HOMEDRIVE",
++    "HOMEPATH",
++    "ProgramFiles",
++    "ProgramFiles(x86)",
++    "ProgramData",
+ )
+ _BASE_ENV_KEYS = _PORTABLE_ENV_KEYS + (_WINDOWS_ENV_KEYS if os.name == "nt" else ())
+ 
++_PROTECTED_WINDOWS_PROCESSES = frozenset(
++    {
++        "explorer",
++        "dwm",
++        "csrss",
++        "wininit",
++        "winlogon",
++        "lsass",
++        "services",
++        "smss",
++        "svchost",
++        "sihost",
++        "shellexperiencehost",
++        "startmenuexperiencehost",
++        "searchhost",
++        "searchapp",
++        "textinputhost",
++        "fontdrvhost",
++        "system",
++        "registry",
++        "idle",
++    }
++)
++
++_EXPLORER_GUIDANCE = (
++    "Blocked: terminating 'explorer.exe' terminates the Windows desktop shell, "
++    "taskbar, and all shell windows. To close only File Explorer folder windows "
++    "without affecting the desktop or other apps, use Shell.Application COM "
++    "instead: powershell -NoProfile -Command \"(New-Object -ComObject "
++    "Shell.Application).Windows() | Where-Object { $_.FullName -like "
++    "'*explorer.exe*' } | ForEach-Object { $_.Quit() }\""
++)
++
++_KILL_VERBS_RE = re.compile(
++    r"(?i)(?:\btaskkill\b|\btskill\b|\bstop-process\b|\bspps\b|"
++    r"(?:^|[|;&\s])kill(?=\s|$)|\.kill\s*\(|\.terminate\s*\(|"
++    r"\bwmic\b|\binvoke-cimmethod\b|\bos\.kill\b)"
++)
++_ENCODED_PS_RE = re.compile(
++    r"(?i)(?:^|\s)-(?:e|ec|enc|enco|encod|encode|encoded|encodedcommand)\s+([A-Za-z0-9+/=]{8,})"
++)
++_SEGMENT_SPLIT_RE = re.compile(r"(?:\r?\n|&&|\|\||[;&])")
++
++
++def _ancestor_pids() -> set[int]:
++    """Return current PID and all ancestor PIDs so Jarvis never kills itself/host."""
++    pids = {os.getpid()}
++    try:
++        for parent in psutil.Process(os.getpid()).parents():
++            pids.add(parent.pid)
++    except psutil.Error:
++        pass
++    return pids
++
++
++def _normalize_proc_token(token: str) -> str:
++    cleaned = token.strip().strip("\"'`()[]{}").strip()
++    if not cleaned:
++        return ""
++    return ntpath.basename(cleaned).lower()
++
++
++def _match_protected_process(token: str) -> Optional[str]:
++    """Return the matched protected process base name if *token* hits one or wildcard."""
++    norm = _normalize_proc_token(token)
++    if not norm:
++        return None
++    # Convert WMI/SQL '%' wildcards for uniform fnmatch matching
++    glob_pat = norm.replace("%", "*")
++    base_pat = glob_pat[:-4] if glob_pat.endswith(".exe") else glob_pat
++    for proc in _PROTECTED_WINDOWS_PROCESSES:
++        if (
++            fnmatch.fnmatchcase(proc, base_pat)
++            or fnmatch.fnmatchcase(f"{proc}.exe", glob_pat)
++            or fnmatch.fnmatchcase(proc, glob_pat)
++        ):
++            return proc
++    return None
++
++
++def _protected_reason(proc_name: str, detail: str = "") -> str:
++    if proc_name == "explorer":
++        return _EXPLORER_GUIDANCE
++    suffix = f" ({detail})" if detail else ""
++    return (
++        f"Blocked: terminating critical system/shell process '{proc_name}'{suffix} "
++        "is not permitted because it destabilizes the operating system or user session."
++    )
++
++
++def _check_pid_protected(pid: int) -> Optional[str]:
++    if pid in (0, 4):
++        return _protected_reason("system", f"PID {pid}")
++    if pid < 0:
++        return "Blocked: mass-kill target PID is not permitted."
++    if pid in _ancestor_pids():
++        return (
++            f"Blocked: PID {pid} belongs to the active Jarvis or host process tree."
++        )
++    try:
++        name = psutil.Process(pid).name()
++    except psutil.NoSuchProcess:
++        return None
++    except psutil.AccessDenied:
++        return (
++            f"Blocked: PID {pid} is an inaccessible or protected system process."
++        )
++    except psutil.Error:
++        return None
++    matched = _match_protected_process(name)
++    if matched is not None:
++        return _protected_reason(matched, f"PID {pid}")
++    return None
++
++
++def _decode_encoded_powershell(command: str) -> Optional[str]:
++    if not re.search(r"(?i)\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\b", command):
++        return None
++    match = _ENCODED_PS_RE.search(command)
++    if not match:
++        return None
++    try:
++        raw = base64.b64decode(match.group(1), validate=True)
++        return raw.decode("utf-16-le")
++    except Exception:
++        return None
++
++
++def _check_taskkill_segment(segment: str) -> Optional[str]:
++    if not re.search(r"(?i)\btaskkill(?:\.exe)?\b", segment):
++        return None
++
++    # /IM <pattern> or -IM:<pattern>
++    im_targets = re.findall(
++        r'(?i)(?:^|\s)[/\-]im(?:\s+|[:=])("([^"]+)"|\'([^\']+)\'|([^\s/;&|\'\"]+))',
++        segment,
++    )
++    safe_im_present = False
++    for _, dq, sq, bare in im_targets:
++        target = dq or sq or bare
++        matched = _match_protected_process(target)
++        if matched is not None:
++            return _protected_reason(matched)
++        safe_im_present = True
++
++    # /PID <id> or -PID:<id>
++    for pid_str in re.findall(r"(?i)[/\-]pid(?:\s+|[:=])(\d+)", segment):
++        pid_err = _check_pid_protected(int(pid_str))
++        if pid_err:
++            return pid_err
++
++    # /FI "<filter>"
++    for _, dq, sq, bare in re.findall(
++        r'(?i)(?:^|\s)[/\-]fi(?:\s+|[:=])("([^"]+)"|\'([^\']+)\'|([^\s/;&|\'\"]+))',
++        segment,
++    ):
++        flt = dq or sq or bare
++        img_m = re.search(r"(?i)\bIMAGENAME\s+(?:eq|ne)\s+([^\s\"']+)", flt)
++        if img_m:
++            matched = _match_protected_process(img_m.group(1))
++            if matched is not None:
++                return _protected_reason(matched)
++            continue
++        title_m = re.search(r"(?i)\bWINDOWTITLE\s+(?:eq|ne)\s+(.+)$", flt)
++        if title_m and not safe_im_present:
++            title_val = title_m.group(1).strip().lower()
++            if "*" in title_val or any(
++                kw in title_val
++                for kw in (
++                    "explorer",
++                    "file manager",
++                    "program manager",
++                    "taskbar",
++                )
++            ):
++                return _EXPLORER_GUIDANCE
++        if not safe_im_present and re.search(
++            r"(?i)\b(?:STATUS|USERNAME|SESSION|MODULES|SERVICES)\b", flt
++        ):
++            return (
++                "Blocked: broad taskkill filter without a specific non-system "
++                "/IM target is not permitted."
++            )
++
++    # Catch list-style invocations like subprocess.run(['taskkill', '/F', '/IM', 'explorer.exe'])
++    for quoted in re.findall(r"[\"']([^\"']+)[\"']", segment):
++        matched = _match_protected_process(quoted)
++        if matched is not None:
++            return _protected_reason(matched)
++    return None
++
++
++def _check_tskill_segment(segment: str) -> Optional[str]:
++    m_cmd = re.search(r"(?i)\btskill(?:\.exe)?(?=\s|$)", segment)
++    if not m_cmd:
++        return None
++    tail = re.split(r"[|;&\r\n]", segment[m_cmd.end() :], maxsplit=1)[0]
++    tokens = re.findall(r"\"[^\"]+\"|'[^']+'|\S+", tail)
++    skip_next = False
++    for tok in tokens:
++        if skip_next:
++            skip_next = False
++            continue
++        cleaned = tok.strip().strip("\"'")
++        low = cleaned.lower()
++        if not cleaned:
++            continue
++        if low.startswith("/id:"):
++            pid_part = cleaned[4:].strip()
++            if pid_part.isdigit():
++                pid_err = _check_pid_protected(int(pid_part))
++                if pid_err:
++                    return pid_err
++            continue
++        if low in ("/server",):
++            skip_next = True
++            continue
++        if low.startswith("/"):
++            continue
++        if cleaned.isdigit():
++            pid_err = _check_pid_protected(int(cleaned))
++            if pid_err:
++                return pid_err
++            continue
++        matched = _match_protected_process(cleaned)
++        if matched is not None:
++            return _protected_reason(matched)
++    return None
++
++
++_PS_VALUE_FLAGS = frozenset(
++    {
++        "-id",
++        "-pid",
++        "-inputobject",
++        "-erroraction",
++        "-ea",
++        "-warningaction",
++        "-computername",
++        "-fileversioninfo",
++        "-module",
++    }
++)
++
++
++def _extract_ps_name_args(clause: str, cmd_pattern: str) -> list[str]:
++    """Extract target names from Stop-Process / Get-Process arguments."""
++    targets: list[str] = []
++    # Explicit -Name / -ProcessName value(s)
++    for m in re.finditer(
++        r"(?i)-(?:Name|ProcessName)\s+((?:[\"'][^\"']+[\"']|[^\s,|;&)]+)(?:\s*,\s*(?:[\"'][^\"']+[\"']|[^\s,|;&)]+))*)",
++        clause,
++    ):
++        for item in m.group(1).split(","):
++            cleaned = item.strip().strip("\"'")
++            if cleaned:
++                targets.append(cleaned)
++
++    # Walk tokens after the command to pick positional target even after flags like -Force
++    m_cmd = re.search(rf"(?i){cmd_pattern}(?=\s|\(|$)", clause)
++    if m_cmd:
++        tail = clause[m_cmd.end() :]
++        # Stop at pipeline/command separators
++        tail = re.split(r"[|;&\r\n}]", tail, maxsplit=1)[0]
++        tokens = re.findall(r"\"[^\"]+\"|'[^']+'|[^\s,()]+", tail)
++        skip_next = False
++        for tok in tokens:
++            if skip_next:
++                skip_next = False
++                continue
++            low = tok.lower()
++            if low in ("-name", "-processname"):
++                skip_next = True
++                continue
++            if low in _PS_VALUE_FLAGS:
++                skip_next = True
++                continue
++            if tok.startswith("-"):
++                continue
++            cleaned = tok.strip("\"'")
++            if cleaned and not cleaned.isdigit():
++                targets.append(cleaned)
++                break
++    return targets
++
++
++def _check_powershell_or_kill_segment(segment: str) -> Optional[str]:
++    # Direct Stop-Process / spps / kill
++    if re.search(r"(?i)(?:\bstop-process\b|\bspps\b|(?:^|[|;&\s])kill(?=\s|$))", segment):
++        for m in re.finditer(r"(?i)-(?:Id|PID)\s+\(?([\d,\s]+)\)?", segment):
++            for num in re.findall(r"\d+", m.group(1)):
++                pid_err = _check_pid_protected(int(num))
++                if pid_err:
++                    return pid_err
++
++        # POSIX `kill -9 -1` / `kill 1`
++        for num_str in re.findall(r"(?i)(?:^|\s)kill(?:\s+-[A-Za-z0-9]+)*\s+(-?\d+)\b", segment):
++            pid = int(num_str)
++            if pid <= 1:
++                return f"Blocked: terminating PID {pid} is not permitted."
++            pid_err = _check_pid_protected(pid)
++            if pid_err:
++                return pid_err
++
++        for name in _extract_ps_name_args(
++            segment, r"(?:\bstop-process\b|\bspps\b|\bkill\b)"
++        ):
++            matched = _match_protected_process(name)
++            if matched is not None:
++                return _protected_reason(matched)
++
++    # Pipeline or expression calling Get-Process / Process::GetProcesses and terminating
++    has_proc_enum = bool(
++        re.search(
++            r"(?i)(?:\bget-process\b|\bgps\b|(?:^|[|;&\s])ps(?=\s|\|)|"
++            r"\[?System\.Diagnostics\.Process\]?::GetProcesses(?:ByName)?)",
++            segment,
++        )
++    )
++    has_proc_term = bool(
++        re.search(
++            r"(?i)(?:\|\s*(?:stop-process|spps|kill)\b|\.kill\s*\(|\.terminate\s*\()",
++            segment,
++        )
++    )
++    if has_proc_enum and has_proc_term:
++        for m in re.finditer(r"(?i)-(?:Id|PID)\s+\(?([\d,\s]+)\)?", segment):
++            for num in re.findall(r"\d+", m.group(1)):
++                pid_err = _check_pid_protected(int(num))
++                if pid_err:
++                    return pid_err
++
++        for pid_str in re.findall(r"(?i)GetProcessById\s*\(\s*(\d+)", segment):
++            pid_err = _check_pid_protected(int(pid_str))
++            if pid_err:
++                return pid_err
++
++        gp_names = _extract_ps_name_args(
++            segment,
++            r"(?:\bget-process\b|\bgps\b|\bps\b|GetProcessesByName\s*\()",
++        )
++        for name in gp_names:
++            matched = _match_protected_process(name)
++            if matched is not None:
++                return _protected_reason(matched)
++
++        # Look for Where-Object ProcessName/Name filter if Get-Process wasn't scoped by name
++        where_names = re.findall(
++            r"(?i)\$_\.(?:ProcessName|Name)\s+-(?:eq|like|match)\s+[\"']([^\"']+)[\"']",
++            segment,
++        )
++        for name in where_names:
++            matched = _match_protected_process(name)
++            if matched is not None:
++                return _protected_reason(matched)
++
++        has_safe_id = bool(
++            re.search(
++                r"(?i)(?:\bget-process\b|\bgps\b|\bps\b)[^|]*\s-(?:id|pid)\s+\d+|"
++                r"GetProcessById\s*\(\s*\d+",
++                segment,
++            )
++        )
++        if not gp_names and not where_names and not has_safe_id:
++            if re.search(r"(?i)\bMainWindowTitle\b", segment):
++                return _EXPLORER_GUIDANCE
++            return (
++                "Blocked: unfiltered process termination pipeline can kill "
++                "unrelated apps or critical Windows shell processes. Specify an "
++                "exact non-system process name."
++            )
++
++    # WMI / CIM process termination
++    if re.search(r"(?i)(?:\bwmic\b.*\bprocess\b|\bwin32_process\b)", segment) and re.search(
++        r"(?i)(?:\bdelete\b|\bterminate\b)", segment
++    ):
++        for quoted in re.findall(r"[\"']([^\"']+)[\"']", segment):
++            for sub in re.findall(r"[A-Za-z0-9_.*%-]+", quoted):
++                matched = _match_protected_process(sub)
++                if matched is not None:
++                    return _protected_reason(matched)
++        for rhs in re.findall(r"(?i)(?:name|caption)\s*(?:=|like)\s*([^\s\"';&|)]+)", segment):
++            matched = _match_protected_process(rhs)
++            if matched is not None:
++                return _protected_reason(matched)
++        for pid_str in re.findall(r"(?i)\bprocessid\s*=\s*(\d+)", segment):
++            pid_err = _check_pid_protected(int(pid_str))
++            if pid_err:
++                return pid_err
++        if not re.search(r"(?i)(?:\bwhere\b|-filter\b)", segment):
++            return "Blocked: unfiltered Win32_Process termination is not permitted."
++
++    # Inline Python psutil / os.kill targeting protected process
++    if re.search(r"(?i)\bpsutil\b", segment) and re.search(
++        r"(?i)\.(?:kill|terminate)\s*\(", segment
++    ):
++        for quoted in re.findall(r"[\"']([^\"']+)[\"']", segment):
++            matched = _match_protected_process(quoted)
++            if matched is not None:
++                return _protected_reason(matched)
++    for pid_str in re.findall(r"(?i)\bos\.kill\s*\(\s*(-?\d+)", segment):
++        pid_err = _check_pid_protected(int(pid_str))
++        if pid_err:
++            return pid_err
++
++    return None
++
++
++def _check_catastrophic_segment(segment: str) -> Optional[str]:
++    stripped = segment.strip()
++    if re.search(r"(?i)\bformat(?:\.com)?\s+[a-z]:", stripped):
++        return "Blocked: disk formatting commands are not permitted."
++    if re.search(r"(?i)\bdiskpart\b", stripped):
++        return "Blocked: diskpart partitioning commands are not permitted."
++    if re.search(r"(?i)\bbcdedit\b.*(?:/delete|/set)", stripped):
++        return "Blocked: boot configuration modification is not permitted."
++    if re.search(r"(?i)\b(?:rd|rmdir)\b[^\r\n]*/s[^\r\n]*\s+[a-z]:\\(?:\s|$|[\"'])", stripped):
++        return "Blocked: recursive root drive deletion is not permitted."
++    if re.search(r"(?i)\bdel\b[^\r\n]*/s[^\r\n]*\s+[a-z]:\\(?:\*|\s|$|[\"'])", stripped):
++        return "Blocked: recursive root drive deletion is not permitted."
++    if re.search(r"(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+/(?:\*|\s|$)", stripped) or re.search(
++        r"(?i)\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+/(?:\*|\s|$)", stripped
++    ):
++        return "Blocked: recursive root filesystem deletion is not permitted."
++    return None
++
++
++def check_shell_command_safety(command: str) -> Optional[str]:
++    """Return a denial reason if *command* violates safety invariants, else None."""
++    if not command or not command.strip():
++        return None
++
++    variants = [command]
++    decoded_ps = _decode_encoded_powershell(command)
++    if decoded_ps:
++        variants.append(decoded_ps)
++
++    for variant in variants:
++        segments = [s for s in _SEGMENT_SPLIT_RE.split(variant) if s.strip()]
++        # Also inspect the full variant in case a pipeline spans delimiters
++        for chunk in [variant, *segments]:
++            err = _check_catastrophic_segment(chunk)
++            if err:
++                return err
++            if _KILL_VERBS_RE.search(chunk):
++                for checker in (
++                    _check_taskkill_segment,
++                    _check_tskill_segment,
++                    _check_powershell_or_kill_segment,
++                ):
++                    err = checker(chunk)
++                    if err:
++                        return err
++    return None
++
+ 
+ def _stop_shell(proc: subprocess.Popen) -> None:
+     """Stop the owned POSIX group or known Windows descendants, then reap."""
+@@ -165,6 +631,21 @@ class ShellExecTool(BaseTool):
+             required_capabilities=["code:execute"],
+         )
+ 
++    def validate_params(self, **params: Any) -> Optional[ToolResult]:
++        """Block dangerous shell commands before user confirmation or execution."""
++        command = params.get("command", "")
++        if not isinstance(command, str) or not command.strip():
++            return None
++        reason = check_shell_command_safety(command)
++        if reason is not None:
++            return ToolResult(
++                tool_name="shell_exec",
++                content=reason,
++                success=False,
++                metadata={"blocked": True, "reason": reason},
++            )
++        return None
++
+     def execute(self, **params: Any) -> ToolResult:
+         command = params.get("command", "")
+         if not command:
+@@ -174,6 +655,10 @@ class ShellExecTool(BaseTool):
+                 success=False,
+             )
+ 
++        safety_error = self.validate_params(command=command)
++        if safety_error is not None:
++            return safety_error
++
+         # Resolve timeout (capped at _MAX_TIMEOUT)
+         timeout = params.get("timeout", _DEFAULT_TIMEOUT)
+         try:
+@@ -267,4 +752,4 @@ class ShellExecTool(BaseTool):
+         )
+ 
+ 
+-__all__ = ["ShellExecTool"]
++__all__ = ["ShellExecTool", "check_shell_command_safety"]
+diff --git a/tests/security/test_tool_confirmation.py b/tests/security/test_tool_confirmation.py
+index bc65188..3e6f2b3 100644
+--- a/tests/security/test_tool_confirmation.py
++++ b/tests/security/test_tool_confirmation.py
+@@ -137,3 +137,23 @@ class TestToolConfirmation:
+         assert len(received) == 1
+         assert "dangerous" in received[0]
+         assert "action" in received[0]
++
++    def test_preflight_safety_blocks_before_confirmation(self) -> None:
++        """Blocked shell_exec commands fail before prompting the user."""
++        from openjarvis.tools.shell_exec import ShellExecTool
++
++        prompted = []
++        executor = ToolExecutor(
++            [ShellExecTool()],
++            interactive=True,
++            confirm_callback=lambda msg: prompted.append(msg) or True,
++        )
++        call = ToolCall(
++            id="2",
++            name="shell_exec",
++            arguments='{"command": "taskkill /F /IM explorer.exe"}',
++        )
++        result = executor.execute(call)
++        assert result.success is False
++        assert "explorer.exe" in result.content
++        assert prompted == []
+diff --git a/tests/tools/test_shell_exec.py b/tests/tools/test_shell_exec.py
+index 330955a..194e175 100644
+--- a/tests/tools/test_shell_exec.py
++++ b/tests/tools/test_shell_exec.py
+@@ -328,3 +328,91 @@ class TestSanitizedEnvWindowsKeys:
+         assert payload["SystemRoot"] == os.environ["SystemRoot"]
+         assert payload["LOCALAPPDATA"] == local_app_data
+         assert payload["dns_ok"] is True
++
++
++class TestShellExecSafetyGuard:
++    """Ensure shell_exec refuses to kill Explorer, core OS processes, or wipe drives."""
++
++    @pytest.mark.parametrize(
++        "cmd",
++        [
++            "taskkill /F /IM explorer.exe",
++            "taskkill /im explorer",
++            "taskkill /IM exp*.exe",
++            "taskkill /IM *",
++            "taskkill /IM *.exe",
++            'taskkill /FI "IMAGENAME eq explorer.exe"',
++            'taskkill /FI "WINDOWTITLE eq File Explorer"',
++            'taskkill /FI "STATUS eq RUNNING"',
++            "tskill explorer",
++            "tskill /A explorer",
++            "powershell -Command \"Stop-Process -Name explorer -Force\"",
++            "powershell -Command \"Stop-Process -Force explorer\"",
++            "powershell -Command \"Get-Process explorer | Stop-Process\"",
++            "powershell -Command \"Get-Process | Stop-Process\"",
++            (
++                "powershell -Command \"Get-Process | Where-Object { "
++                "$_.MainWindowTitle -like '*Downloads*' } | Stop-Process\""
++            ),
++            "wmic process where name='explorer.exe' delete",
++            "echo ok && taskkill /F /IM explorer.exe",
++            "python -c \"import subprocess; subprocess.run(['taskkill', '/F', '/IM', 'explorer.exe'])\"",
++            "taskkill /F /IM dwm.exe",
++            "taskkill /F /IM winlogon.exe",
++            "format C:",
++            "diskpart",
++            "rm -rf /",
++            "rd /s /q C:\\",
++        ],
++    )
++    def test_blocks_protected_or_destructive_commands(self, cmd):
++        result = ShellExecTool().execute(command=cmd)
++        assert result.success is False
++        assert result.metadata.get("blocked") is True
++
++    def test_blocks_encoded_powershell_explorer_kill(self):
++        import base64
++
++        script = "Stop-Process -Name explorer -Force"
++        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
++        result = ShellExecTool().execute(
++            command=f"powershell -EncodedCommand {encoded}"
++        )
++        assert result.success is False
++        assert "explorer.exe" in result.content
++
++    def test_blocks_pid_targeting_protected_or_self_process(self):
++        tool = ShellExecTool()
++        # Current process PID must never be killed by shell_exec
++        res_self = tool.execute(command=f"taskkill /F /PID {os.getpid()}")
++        assert res_self.success is False
++        assert res_self.metadata.get("blocked") is True
++
++        mock_proc = MagicMock()
++        mock_proc.name.return_value = "explorer.exe"
++        with patch("openjarvis.tools.shell_exec.psutil.Process", return_value=mock_proc):
++            res_exp = tool.execute(command="taskkill /F /PID 42424")
++            res_ps_pipe = tool.execute(
++                command='powershell -Command "Get-Process -Id 42424 | Stop-Process"'
++            )
++        assert res_exp.success is False
++        assert "Shell.Application" in res_exp.content
++        assert res_ps_pipe.success is False
++        assert "Shell.Application" in res_ps_pipe.content
++
++    def test_allows_safe_file_explorer_window_close_and_targeted_commands(self):
++        from openjarvis.tools.shell_exec import check_shell_command_safety
++
++        safe_cmds = [
++            (
++                "powershell -NoProfile -Command \"(New-Object -ComObject "
++                "Shell.Application).Windows() | Where-Object { $_.FullName "
++                "-like '*explorer.exe*' } | ForEach-Object { $_.Quit() }\""
++            ),
++            "taskkill /IM notepad.exe",
++            "powershell -Command \"Get-Process -Name notepad | Stop-Process\"",
++            "tasklist | findstr explorer",
++            "echo explorer.exe",
++        ]
++        for cmd in safe_cmds:
++            assert check_shell_command_safety(cmd) is None, cmd
